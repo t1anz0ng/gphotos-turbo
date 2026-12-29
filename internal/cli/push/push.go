@@ -2,7 +2,12 @@ package push
 
 import (
 	"context"
+	"net/http"
+	"sync"
+	"sync/atomic"
+
 	gphotos "github.com/gphotosuploader/google-photos-api-client-go/v3"
+	"github.com/gphotosuploader/google-photos-api-client-go/v3/media_items"
 	"github.com/gphotosuploader/google-photos-api-client-go/v3/uploader"
 	"github.com/gphotosuploader/gphotos-uploader-cli/internal/app"
 	"github.com/gphotosuploader/gphotos-uploader-cli/internal/cli/flags"
@@ -12,7 +17,6 @@ import (
 	"github.com/gphotosuploader/gphotos-uploader-cli/internal/upload"
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
-	"net/http"
 )
 
 // PushCmd holds the required data for the push cmd
@@ -20,7 +24,9 @@ type PushCmd struct {
 	*flags.GlobalFlags
 
 	// command flags
-	DryRunMode bool
+	DryRunMode  bool
+	Concurrency int
+	BatchSize   int
 }
 
 func NewCommand(globalFlags *flags.GlobalFlags) *cobra.Command {
@@ -35,6 +41,8 @@ func NewCommand(globalFlags *flags.GlobalFlags) *cobra.Command {
 	}
 
 	pushCmd.Flags().BoolVar(&cmd.DryRunMode, "dry-run", false, "Dry run mode")
+	pushCmd.Flags().IntVarP(&cmd.Concurrency, "concurrency", "j", 8, "Number of concurrent file uploads")
+	pushCmd.Flags().IntVar(&cmd.BatchSize, "batch-size", 25, "Number of uploaded tokens per batchCreate request (1-50)")
 
 	return pushCmd
 }
@@ -88,9 +96,21 @@ func (cmd *PushCmd) push(ctx context.Context, cli *app.App, photosService *gphot
 		}
 
 		totalItems := len(itemsToUpload)
-		var uploadedItems int
+		var uploadedItems int64
 
-		cli.Logger.Infof("Found %d items to be uploaded processing location '%s'.", totalItems, config.SourceFolder)
+		concurrency := cmd.Concurrency
+		if concurrency <= 0 {
+			concurrency = 1
+		}
+		batchSize := cmd.BatchSize
+		if batchSize <= 0 {
+			batchSize = 1
+		}
+		if batchSize > 50 {
+			batchSize = 50
+		}
+
+		cli.Logger.Infof("Found %d items to be uploaded processing location '%s' (concurrency=%d, batch-size=%d).", totalItems, config.SourceFolder, concurrency, batchSize)
 
 		bar := feedback.NewTaskProgressBar("Uploading files...", totalItems, !cmd.Debug)
 
@@ -102,72 +122,193 @@ func (cmd *PushCmd) push(ctx context.Context, cli *app.App, photosService *gphot
 				continue
 			}
 
-			for _, file := range files {
-				cli.Logger.Debugf("Processing (%d/%d): %s", uploadedItems+1, totalItems, file)
+			if cmd.DryRunMode {
+				for range files {
+					bar.Add(1)
+					uploadedItems++
+				}
+				continue
+			}
 
-				if !cmd.DryRunMode {
-					// Upload the file and add it to PhotosService.
-					item, err := photosService.UploadToAlbum(ctx, albumId, file.Path)
+			type uploadedToken struct {
+				file  upload.FileItem
+				token string
+				err   error
+			}
 
-					// Check if the Google Photos daily quota has been exceeded.
+			workCtx, cancel := context.WithCancel(ctx)
+			jobs := make(chan upload.FileItem)
+			results := make(chan uploadedToken, concurrency*2)
+
+			var wg sync.WaitGroup
+			for w := 0; w < concurrency; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-workCtx.Done():
+							return
+						case file, ok := <-jobs:
+							if !ok {
+								return
+							}
+							token, err := photosService.Uploader.UploadFile(workCtx, file.Path)
+							select {
+							case results <- uploadedToken{file: file, token: token, err: err}:
+							case <-workCtx.Done():
+								return
+							}
+						}
+					}
+				}()
+			}
+
+			go func() {
+				defer close(jobs)
+				for _, file := range files {
+					select {
+					case <-workCtx.Done():
+						return
+					case jobs <- file:
+					}
+				}
+			}()
+
+			go func() {
+				wg.Wait()
+				close(results)
+			}()
+
+			pending := make([]uploadedToken, 0, batchSize)
+			var quotaErr error
+
+			flush := func() {
+				if len(pending) == 0 {
+					return
+				}
+				batch := make([]media_items.SimpleMediaItem, len(pending))
+				for i, p := range pending {
+					batch[i] = media_items.SimpleMediaItem{
+						UploadToken: p.token,
+						Filename:    p.file.Path,
+					}
+				}
+
+				created, err := photosService.MediaItems.CreateManyToAlbum(workCtx, albumId, batch)
+				if err != nil {
 					var e *gphotos.ErrDailyQuotaExceeded
 					if errors.As(err, &e) {
 						cli.Logger.Failf("returning 'quota exceeded' error")
-						return err
+						quotaErr = err
+						cancel()
+						pending = pending[:0]
+						return
 					}
-
-					if err != nil {
-						cli.Logger.Failf("Error processing %s: %s", file, err)
-						continue
+					for _, p := range pending {
+						cli.Logger.Failf("Error processing %s: %s", p.file, err)
 					}
+					pending = pending[:0]
+					return
+				}
 
+				for i, p := range pending {
+					var item *media_items.MediaItem
+					if i < len(created) {
+						item = created[i]
+					}
 					// The API can reject an item without returning an error, in
 					// which case no media item is created. Do not track it as
 					// uploaded so a later run retries it.
 					if item == nil {
-						cli.Logger.Failf("Error processing %s: the API did not create a media item", file)
+						cli.Logger.Failf("Error processing %s: the API did not create a media item", p.file)
 						continue
 					}
 
-					// Mark the file as uploaded in the FileTracker.
-					if err := cli.FileTracker.MarkAsUploaded(file.Path); err != nil {
-						cli.Logger.Warnf("Tracking file as uploaded failed: file=%s, error=%v", file, err)
+					if err := cli.FileTracker.MarkAsUploaded(p.file.Path); err != nil {
+						cli.Logger.Warnf("Tracking file as uploaded failed: file=%s, error=%v", p.file, err)
 					}
 
 					if config.DeleteAfterUpload {
-						if err := file.Remove(); err != nil {
-							cli.Logger.Errorf("Deletion request failed: file=%s, err=%v", file, err)
+						if err := p.file.Remove(); err != nil {
+							cli.Logger.Errorf("Deletion request failed: file=%s, err=%v", p.file, err)
 						}
 					}
+
+					bar.Add(1)
+					atomic.AddInt64(&uploadedItems, 1)
+				}
+				pending = pending[:0]
+			}
+
+			for res := range results {
+				if quotaErr != nil {
+					break
+				}
+				if res.err != nil {
+					var e *gphotos.ErrDailyQuotaExceeded
+					if errors.As(res.err, &e) {
+						cli.Logger.Failf("returning 'quota exceeded' error")
+						quotaErr = res.err
+						cancel()
+						break
+					}
+					cli.Logger.Failf("Error processing %s: %s", res.file, res.err)
+					continue
 				}
 
-				bar.Add(1)
-				uploadedItems++
+				cli.Logger.Debugf("Uploaded bytes (%d/%d): %s", atomic.LoadInt64(&uploadedItems)+1, totalItems, res.file)
+				pending = append(pending, res)
+				if len(pending) >= batchSize {
+					flush()
+				}
+			}
+
+			if quotaErr == nil {
+				flush()
+			}
+			cancel()
+
+			if quotaErr != nil {
+				bar.Finish()
+				return quotaErr
 			}
 		}
 
 		bar.Finish()
 
-		cli.Logger.Donef("%d processed files: %d successfully, %d with errors", totalItems, uploadedItems, totalItems-uploadedItems)
+		doneCount := int(uploadedItems)
+		cli.Logger.Donef("%d processed files: %d successfully, %d with errors", totalItems, doneCount, totalItems-doneCount)
 	}
 	return nil
 }
 
 func newPhotosService(client *http.Client, sessionTracker app.UploadSessionTracker, logger log.Logger) (*gphotos.Client, error) {
-	u, err := uploader.NewResumableUploader(client)
+	simple, err := uploader.NewSimpleUploader(client)
 	if err != nil {
 		return nil, err
 	}
-	u.Store = sessionTracker
-	u.Logger = logger
+	simple.Logger = logger
+
+	resumable, err := uploader.NewResumableUploader(client)
+	if err != nil {
+		return nil, err
+	}
+	resumable.Store = sessionTracker
+	resumable.Logger = logger
 
 	photos, err := gphotos.NewClient(client)
 	if err != nil {
 		return nil, err
 	}
 
-	// Use the resumable uploader to allow large file uploading.
-	photos.Uploader = u
+	// Use SimpleUploader (1 HTTP request, no double-close) for normal files,
+	// falling back to ResumableUploader for large videos (>50 MiB).
+	photos.Uploader = &hybridUploader{
+		simple:    simple,
+		resumable: resumable,
+		maxSimple: defaultSimpleUploadMaxBytes,
+	}
 
 	return photos, nil
 }

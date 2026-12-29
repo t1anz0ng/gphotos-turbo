@@ -419,8 +419,16 @@ func (f *fakeMediaItems) Create(context.Context, media_items.SimpleMediaItem) (*
 func (f *fakeMediaItems) CreateMany(context.Context, []media_items.SimpleMediaItem) ([]*media_items.MediaItem, error) {
 	return nil, errors.New("not implemented")
 }
-func (f *fakeMediaItems) CreateManyToAlbum(context.Context, string, []media_items.SimpleMediaItem) ([]*media_items.MediaItem, error) {
-	return nil, errors.New("not implemented")
+func (f *fakeMediaItems) CreateManyToAlbum(_ context.Context, albumID string, items []media_items.SimpleMediaItem) ([]*media_items.MediaItem, error) {
+	results := make([]*media_items.MediaItem, len(items))
+	for i, item := range items {
+		f.created = append(f.created, createdItem{albumID: albumID, filename: item.Filename})
+		if f.missing[item.Filename] {
+			continue
+		}
+		results[i] = &media_items.MediaItem{ID: "media-" + item.Filename, Filename: item.Filename}
+	}
+	return results, nil
 }
 func (f *fakeMediaItems) Get(context.Context, string) (*media_items.MediaItem, error) {
 	return nil, errors.New("not implemented")
