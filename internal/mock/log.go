@@ -1,8 +1,14 @@
 package mock
 
-import "github.com/sirupsen/logrus"
+import (
+	"sync"
+
+	"github.com/sirupsen/logrus"
+)
 
 type Logger struct {
+	mu sync.Mutex
+
 	DebugInvoked  bool
 	DebugfInvoked bool
 
@@ -46,17 +52,23 @@ func (l *Logger) Debug(args ...interface{}) {
 
 // Debugf marks the function as invoked.
 func (l *Logger) Debugf(format string, args ...interface{}) {
+	l.mu.Lock()
 	l.DebugfInvoked = true
+	l.mu.Unlock()
 }
 
 // Info marks the function as invoked.
 func (l *Logger) Info(args ...interface{}) {
+	l.mu.Lock()
 	l.InfoInvoked = true
+	l.mu.Unlock()
 }
 
 // Infof marks the function as invoked.
 func (l *Logger) Infof(format string, args ...interface{}) {
+	l.mu.Lock()
 	l.InfofInvoked = true
+	l.mu.Unlock()
 }
 
 // Warn marks the function as invoked.

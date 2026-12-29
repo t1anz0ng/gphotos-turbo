@@ -284,7 +284,7 @@ func hjsonToJson(in []byte) ([]byte, error) {
 // defaultSettings() returns a *Config with the default settings of the application.
 func defaultSettings() Config {
 	return Config{
-		SecretsBackendType: "file",
+		SecretsBackendType: "auto",
 		APIAppCredentials: APIAppCredentials{
 			ClientID:     "YOUR_APP_CLIENT_ID",
 			ClientSecret: "YOUR_APP_CLIENT_SECRET",
@@ -295,6 +295,27 @@ func defaultSettings() Config {
 				SourceFolder:      "YOUR_FOLDER_PATH",
 				Album:             "",
 				DeleteAfterUpload: false,
+				IncludePatterns: []string{
+					"**/*.heic", "**/*.HEIC",
+					"**/*.jpeg", "**/*.JPEG",
+					"**/*.jpg", "**/*.JPG",
+					"**/*.png", "**/*.PNG",
+					"**/*.gif", "**/*.GIF",
+					"**/*.webp", "**/*.WEBP",
+					"**/*.avif", "**/*.AVIF",
+					"**/*.raf", "**/*.RAF",
+					"**/*.dng", "**/*.DNG",
+					"**/*.mov", "**/*.MOV",
+					"**/*.mp4", "**/*.MP4",
+					"**/*.avi", "**/*.AVI",
+					"**/*.m4v", "**/*.M4V",
+				},
+				ExcludePatterns: []string{
+					".cache/**",
+					"**/*.xmp", "**/*.XMP",
+					"**/*.aae", "**/*.AAE",
+					"**/.DS_Store",
+				},
 			},
 		},
 	}

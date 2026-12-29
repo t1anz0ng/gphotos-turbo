@@ -1,38 +1,87 @@
-![logo](docs/images/gphotos-uploader-cli-logo.png)
+# gphotos-turbo
 
-Tool to mass upload media folders to your Google Photos account and manage it using a CLI.
+High-speed Google Photos uploader CLI & TUI — a fork of [`gphotosuploader/gphotos-uploader-cli`](https://github.com/gphotosuploader/gphotos-uploader-cli) built for large photo and video libraries.
 
-[![codecov](https://codecov.io/gh/gphotosuploader/gphotos-uploader-cli/branch/main/graph/badge.svg)](https://codecov.io/gh/gphotosuploader/gphotos-uploader-cli)
-[![GitHub release](https://img.shields.io/github/release/gphotosuploader/gphotos-uploader-cli.svg)](https://github.com/gphotosuploader/gphotos-uploader-cli/releases/latest)
-[![GitHub](https://img.shields.io/github/license/gphotosuploader/gphotos-uploader-cli.svg)](LICENSE)
+## Preview
 
-# Google Photos uploader CLI   
+![gphotos-turbo uploading dashboard](docs/images/tui-uploading.svg)
 
-While the official tool only supports macOS and Windows, this brings an uploader to Linux too. Lets you upload photos from, in theory, any OS for which you can compile a Go program.     
+![gphotos-turbo scanning dashboard](docs/images/tui-scanning.svg)
 
-See the [documentation site](https://gphotosuploader.github.io/gphotos-uploader-cli) for more information about this CLI.
+## What's Different from Upstream
 
-## 📣 Help Wanted – New Maintainers Needed 📣
+| Area | Upstream `gphotos-uploader-cli` v6 | `gphotos-turbo` |
+|---|---|---|
+| Upload concurrency | Single-threaded sequential loop | Configurable worker pool (`-j` / `--concurrency`, default `8`) |
+| HTTP round-trips | 4 round-trips per photo (`ResumableUploader`: start → query → upload → batchCreate(1)) | Hybrid uploader: single-request `SimpleUploader` for files ≤ 50 MiB, `ResumableUploader` for large videos |
+| Media item creation | 1 item per `batchCreate` call | Batched `CreateManyToAlbum` (`--batch-size`, default `25`, max `50`) |
+| `file already closed` log spam | Fires on every upload | Eliminated for normal files |
+| Scanning startup | Silent scan | Live scan progress (`checked` / `to upload` / `skipped`) + `SkipDir` for excluded globs (e.g. `.cache/**`) |
+| Error retries | Fails & skips immediately | Exponential backoff on HTTP `429` (up to 6 retries) and transient `5xx`/network errors (up to 3 retries) |
+| Terminal UI | Plain progress bar | Adaptive Charmbracelet full-screen dashboard (`bubbletea` + `bubbles` + `lipgloss`) with smoothed ETA |
 
-Since the original author is no longer using Google Photos, ongoing maintenance is at risk. We’re looking for experienced developers (macOS/Linux, Go) to join the core team, review pull requests, triage issues, and help release updates.
+In real-world testing on large libraries, throughput jumped from ~0.16 files/s to ~3–4 files/s (**~20x faster**).
 
-If you’re interested in becoming a maintainer [read the full announcement](https://github.com/gphotosuploader/gphotos-uploader-cli/issues/539). Your contribution will keep the project alive and improve it for the whole community.
+## Build & Install
 
-# Contributing
-Help us make `gphotos-uploader-cli` the best tool for uploading your local pictures to Google Photos.
+Requires Go 1.26+.
 
-## Reporting Issues
-If you find a bug while working with `gphotos-uploader-cli`, please [open an issue on GitHub](https://github.com/gphotosuploader/gphotos-uploader-cli/issues/new?assignees=pacoorozco&labels=bug&template=bug_report.md) and let us know what went wrong. We will try to fix it as quickly as we can.
+```bash
+git clone https://github.com/t1anz0ng/gphotos-turbo.git
+cd gphotos-turbo
+go build -o /opt/homebrew/bin/gphotos-turbo .
+```
 
-## Feedback & Feature Requests
-You are more than welcome to open issues in this project to:
+Existing configs, OAuth tokens, and LevelDB upload tracking in `~/.gphotos-uploader-cli/` are reused automatically.
 
-- [give feedback](https://github.com/gphotosuploader/gphotos-uploader-cli/issues/new?title=Feedback:)
-- [suggest new features](https://github.com/gphotosuploader/gphotos-uploader-cli/issues/new?labels=feature+request&template=feature_request.md)
+## Initial Setup (Google Cloud OAuth)
 
-## Contributing Code
-This project is mainly written in Golang. If you want to contribute code, see [Contributing guide lines](CONTRIBUTING.md) for more information.
+Run `gphotos-turbo init` to create a ready-to-edit `~/.gphotos-uploader-cli/config.hjson` template (with sensible image/video/RAW defaults) and print the setup guide:
 
-# License
- 
- Use of this source code is governed by an MIT-style license that can be found in the LICENSE [MIT](LICENSE) file.
+```bash
+gphotos-turbo init
+# Or print only the guide without modifying config:
+gphotos-turbo init --guide
+```
+
+1. **Create a project** at [Google Cloud Console](https://console.cloud.google.com/) and select it.
+2. **Enable the Photos Library API** under *APIs & Services → Library*.
+3. **Configure Branding** at [Auth Branding](https://console.cloud.google.com/auth/branding): fill in App name, Support email, Homepage URL & Privacy policy URL (e.g. `https://example.com`), and add `example.com` (without `https://`) under *Authorized domains*. Click **Save**.
+4. **Publish the app** at [Auth Audience](https://console.cloud.google.com/auth/audience): click **Publish app** and confirm. Personal apps do not require verification review, and publishing avoids 403 test-user errors and 7-day token expiration.
+5. **Create OAuth credentials** at [Auth Clients](https://console.cloud.google.com/auth/clients): choose **Desktop app**, then copy the Client ID and Client Secret.
+6. **Edit** `~/.gphotos-uploader-cli/config.hjson` and fill in `ClientID`, `ClientSecret`, `Account`, and `SourceFolder`.
+7. **Authenticate**: run `gphotos-turbo auth`. When Google displays *"This app isn't verified"*, click **Advanced → Go to app (unsafe)** and grant access.
+
+## Usage
+
+```bash
+# Authenticate once with your Google Cloud OAuth credentials
+gphotos-turbo auth
+
+# Dry run
+gphotos-turbo push --dry-run
+
+# Upload with adaptive Bubble Tea dashboard (default: 8 workers, batch size 25)
+gphotos-turbo push
+
+# Tune concurrency / batch size (lower -j if hitting HTTP 429 rate limits)
+gphotos-turbo push -j 6 --batch-size 25
+
+# Disable full-screen TUI (for scripts, cron, or debugging)
+gphotos-turbo push --no-tui
+```
+
+### Push Flags
+
+- `-j, --concurrency int` — Number of concurrent file uploads (default `8`)
+- `--batch-size int` — Number of uploaded tokens per `batchCreate` request, `1–50` (default `25`)
+- `--dry-run` — Preview matched files without uploading
+- `--no-tui` — Disable the full-screen Bubble Tea dashboard (auto-disabled for non-TTY, `--debug`, and `--silent`)
+
+## Resumability & Errors
+
+Only items for which Google Photos returns a created `MediaItem` are recorded in `~/.gphotos-uploader-cli/uploaded_files`. Press `q` or `Ctrl+C` at any time — re-running `gphotos-turbo push` automatically skips completed files and retries failed or newly added ones.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -17,20 +17,25 @@ import (
 
 var (
 	longCommandDescription = `
-Google Photos Command Line Interface (CLI)
+gphotos-turbo — High-speed Google Photos uploader CLI & TUI
 
-This CLI application allows you to upload pictures and videos to Google Photos. You can upload folders to your Google Photos account and organize them in albums automatically. Additionally, you can list albums and media items already uploaded to Google Photos.
+Fork of gphotos-uploader-cli with concurrent uploads, batchCreate commits,
+single-round-trip simple uploads, automatic HTTP 429 & transient error retries,
+and a full-screen Charmbracelet (Bubble Tea + Lipgloss) dashboard.
 
-To get started, initialize your settings by running the following command:
-$ gphotos-uploader-cli init
+To get started, initialize your settings by running:
+$ gphotos-turbo init
 
-Once configured, you can uploading your files with this command:
-$ gphotos-uploder-cli push
+Once configured, upload your folders with:
+$ gphotos-turbo push
 
-Or you can list your albums in Google Photos by running:
-$ gphotos-uploader-cli list albums
+Or list your albums in Google Photos with:
+$ gphotos-turbo list albums
 
-For more information, visit: https://gphotosuploader.github.io/gphotos-uploader-cli.
+For full documentation (agent-friendly Markdown):
+$ gphotos-turbo docs
+
+Fork repository: https://github.com/t1anz0ng/gphotos-turbo
 `
 	globalFlags *flags.GlobalFlags
 
@@ -43,8 +48,8 @@ For more information, visit: https://gphotosuploader.github.io/gphotos-uploader-
 func NewCommand() *cobra.Command {
 	// ArduinoCli is the root command
 	gphotosCLI := &cobra.Command{
-		Use:               "gphotos-uploader-cli",
-		Short:             "Google Photos CLI.",
+		Use:               "gphotos-turbo",
+		Short:             "High-speed Google Photos CLI & TUI.",
 		Long:              longCommandDescription,
 		PersistentPreRunE: preRun,
 	}
@@ -66,6 +71,7 @@ func createCliCommandTree(cmd *cobra.Command) {
 	cmd.AddCommand(auth.NewCommand(globalFlags))
 	cmd.AddCommand(list.NewCommand(globalFlags))
 	cmd.AddCommand(reset.NewCommand(globalFlags))
+	cmd.AddCommand(NewDocsCmd())
 
 	// TODO: Set flags here instead of passing globalFlags to all commands.
 	// See: https://github.com/arduino/arduino-cli/blob/master/internal/cli/cli.go
